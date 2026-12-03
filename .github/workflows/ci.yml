@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-unit:
+    name: Build + C unit tests (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (-Wall -Wextra -Werror -Wconversion)
+        run: make CC=${{ matrix.cc }}
+      - name: C unit tests
+        run: make CC=${{ matrix.cc }} unit
+      - name: Unit tests with AddressSanitizer + UBSan
+        run: make CC=${{ matrix.cc }} sanitize
+
+  static-analysis:
+    name: Static analysis (cppcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cppcheck
+      - run: >
+          cppcheck --enable=warning,performance,portability --error-exitcode=1
+          --inline-suppr --std=c11 -I firmware/include firmware/src
+
+  system-tests:
+    name: System tests + validation campaign
+    runs-on: ubuntu-latest
+    needs: build-and-unit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Build shared library
+        run: make lib build/unit_tests
+      - name: C unit tests (for the dashboard)
+        run: mkdir -p results && ./build/unit_tests | tee results/unit.txt
+      - name: pytest system suite
+        env:
+          SSD_TRACE_DIR: results/test-traces
+        run: python -m pytest --junitxml=results/junit.xml
+      - name: Validation campaign
+        run: python tools/run_campaign.py --out results
+      - name: Trace gate - no unexpected errors in the GC steady-state workload
+        run: python tools/trace_analyzer.py results/traces/random_overwrite.log --fail-on-error --max-p99-us 40000
+      - name: Build dashboard
+        if: always()
+        run: python tools/dashboard.py --results results --out results/dashboard.html
+      - name: Job summary
+        if: always()
+        run: |
+          echo "## Validation campaign" >> "$GITHUB_STEP_SUMMARY"
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("results/campaign.json"))
+          print("| Workload | Result | WAF | write p99 (us) |")
+          print("|---|---|---|---|")
+          for w in d["workloads"]:
+              p99 = w["trace"]["latency"].get("IO:WRITE", {}).get("p99_us", "-")
+              print(f"| {w['name']} | {'PASS' if w['passed'] else 'FAIL'} | {w['smart'].get('write_amplification','-')} | {p99} |")
+          EOF
+      - name: Upload results (dashboard, traces, junit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-results
+          path: results/
